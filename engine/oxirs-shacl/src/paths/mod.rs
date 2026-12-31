@@ -31,7 +31,6 @@ pub mod propertypathevaluator_clear_cache_group;
 pub mod propertypathevaluator_evaluate_complex_inverse_group;
 pub mod propertypathevaluator_evaluate_inverse_predicate_group;
 pub mod propertypathevaluator_evaluate_path_impl_group;
-pub mod propertypathevaluator_evaluate_path_with_sparql_group;
 pub mod propertypathevaluator_evaluate_predicate_direct_group;
 pub mod propertypathevaluator_evaluate_predicate_group;
 pub mod propertypathevaluator_generate_common_prefixes_group;

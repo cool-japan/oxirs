@@ -9,15 +9,20 @@ use oxirs_core::{
 };
 
 use crate::{
-    paths::PropertyPath, targets::Target, Result, ShaclError, Shape, ShapeId, ShapeType,
-    SHACL_VOCAB,
+    constraints::{
+        logical_constraints::{AndConstraint, NotConstraint, OrConstraint, XoneConstraint},
+        shape_constraints::{ClosedConstraint, NodeConstraint, QualifiedValueShapeConstraint},
+        Constraint,
+    },
+    targets::Target,
+    Result, ShaclError, Shape, ShapeId, ShapeType, SHACL_VOCAB,
 };
 
 use super::parser_shaclc::{
     determine_shape_type, find_shape_iris, get_boolean_object, get_integer_object,
     get_named_node_object, get_string_object, get_string_with_language,
-    parse_constraints_from_blank_node, parse_constraints_from_graph,
-    parse_metadata_from_blank_node, parse_property_path_object, parse_severity,
+    parse_constraints_from_graph, parse_property_path_object, parse_rdf_list_as_terms,
+    parse_rdf_list_to_terms, parse_severity,
 };
 use super::types::{ShapeParsingConfig, ShapeParsingStats};
 
@@ -28,7 +33,9 @@ pub struct ShapeParser {
     strict_mode: bool,
     max_depth: usize,
     stats: ShapeParsingStats,
-    inline_property_shapes: Vec<Shape>,
+    /// Shapes written as blank nodes, and the identifier each was given.
+    inline_shapes: Vec<Shape>,
+    inline_shape_ids: HashMap<BlankNode, ShapeId>,
     blank_node_counter: usize,
 }
 
@@ -39,7 +46,8 @@ impl ShapeParser {
             strict_mode: false,
             max_depth: 50,
             stats: ShapeParsingStats::new(),
-            inline_property_shapes: Vec::new(),
+            inline_shapes: Vec::new(),
+            inline_shape_ids: HashMap::new(),
             blank_node_counter: 0,
         }
     }
@@ -166,7 +174,11 @@ impl ShapeParser {
     }
 
     pub fn parse_shapes_from_graph(&mut self, graph: &Graph) -> Result<Vec<Shape>> {
-        self.inline_property_shapes.clear();
+        self.inline_shapes.clear();
+        self.inline_shape_ids.clear();
+        // A shape kept from another graph may differ, and its inline shapes
+        // would be missing from the result.
+        self.shape_cache.clear();
 
         let mut shapes = Vec::new();
         let mut visited = HashSet::new();
@@ -180,7 +192,7 @@ impl ShapeParser {
             }
         }
 
-        shapes.append(&mut self.inline_property_shapes);
+        shapes.append(&mut self.inline_shapes);
 
         Ok(shapes)
     }
@@ -208,18 +220,13 @@ impl ShapeParser {
         let shape_node = NamedNode::new(shape_iri)
             .map_err(|e| ShaclError::ShapeParsing(format!("Invalid shape IRI {shape_iri}: {e}")))?;
 
-        let shape_type = determine_shape_type(graph, &shape_node)?;
+        let subject = Subject::NamedNode(shape_node.clone());
+        let shape_type = determine_shape_type(graph, &subject)?;
 
         let mut shape = Shape::new(ShapeId::new(shape_iri), shape_type);
 
-        if shape.shape_type == ShapeType::PropertyShape {
-            self.parse_property_path_from_graph(graph, &shape_node, &mut shape)?;
-        }
-
         self.parse_targets_from_graph(graph, &shape_node, &mut shape)?;
-        parse_constraints_from_graph(graph, &shape_node, &mut shape)?;
-        self.parse_property_shapes_from_graph(graph, &shape_node, &mut shape)?;
-        self.parse_shape_metadata_from_graph(graph, &shape_node, &mut shape)?;
+        self.parse_shape_body(graph, &subject, shape_iri, &mut shape, depth)?;
 
         if self.shape_cache.len() < 1000 {
             self.shape_cache
@@ -241,27 +248,174 @@ impl ShapeParser {
         self.shape_cache.len()
     }
 
-    fn parse_property_path_from_graph(
-        &self,
+    /// Parse everything but the targets of a shape, which is the same whether the
+    /// shape is an IRI or a blank node. `base` names its inline shapes.
+    fn parse_shape_body(
+        &mut self,
         graph: &Graph,
-        shape_node: &NamedNode,
+        subject: &Subject,
+        base: &str,
         shape: &mut Shape,
+        depth: usize,
     ) -> Result<()> {
-        let path_prop = NamedNode::new("http://www.w3.org/ns/shacl#path")
-            .map_err(|e| ShaclError::ShapeParsing(format!("Invalid path property IRI: {e}")))?;
+        if shape.is_property_shape() {
+            let path = Predicate::NamedNode(SHACL_VOCAB.path.clone());
+            if let Some(triple) = graph
+                .query_triples(Some(subject), Some(&path), None)
+                .into_iter()
+                .next()
+            {
+                shape.path = Some(parse_property_path_object(graph, triple.object())?);
+            }
+        }
+        parse_constraints_from_graph(graph, subject, shape)?;
+        self.parse_shape_references(graph, subject, base, shape, depth)?;
+        self.parse_property_shapes_from_graph(graph, subject, base, shape, depth)?;
+        parse_closed(graph, subject, shape)?;
+        let sparql = Predicate::NamedNode(SHACL_VOCAB.sparql.clone());
+        if !graph
+            .query_triples(Some(subject), Some(&sparql), None)
+            .is_empty()
+        {
+            tracing::warn!(
+                "Shape {} has a sh:sparql constraint, which is not read from RDF and not checked",
+                shape.id.as_str()
+            );
+        }
+        self.parse_shape_metadata_from_graph(graph, subject, shape)
+    }
 
-        let path_triples = graph.query_triples(
-            Some(&Subject::NamedNode(shape_node.clone())),
-            Some(&Predicate::NamedNode(path_prop)),
-            None,
-        );
+    /// Parse the constraints that refer to other shapes. A shape may have several
+    /// of each, and all of them apply.
+    fn parse_shape_references(
+        &mut self,
+        graph: &Graph,
+        subject: &Subject,
+        base: &str,
+        shape: &mut Shape,
+        depth: usize,
+    ) -> Result<()> {
+        let objects = |predicate: &NamedNode| -> Vec<Object> {
+            let predicate = Predicate::NamedNode(predicate.clone());
+            graph
+                .query_triples(Some(subject), Some(&predicate), None)
+                .into_iter()
+                .map(|triple| triple.object().clone())
+                .collect()
+        };
 
-        if let Some(triple) = path_triples.into_iter().next() {
-            let path = parse_property_path_object(graph, triple.object())?;
-            shape.path = Some(path);
+        for object in objects(&SHACL_VOCAB.node) {
+            let id = self.shape_reference(graph, &Term::from(object), base, depth)?;
+            shape.add_further_constraint(Constraint::Node(NodeConstraint::new(id)));
+        }
+        for object in objects(&SHACL_VOCAB.not) {
+            let id = self.shape_reference(graph, &Term::from(object), base, depth)?;
+            shape.add_further_constraint(Constraint::Not(NotConstraint::new(id)));
         }
 
+        type Build = fn(Vec<ShapeId>) -> Constraint;
+        let lists: [(&NamedNode, Build); 3] = [
+            (&SHACL_VOCAB.and, |ids| {
+                Constraint::And(AndConstraint::new(ids))
+            }),
+            (&SHACL_VOCAB.or, |ids| {
+                Constraint::Or(OrConstraint::new(ids))
+            }),
+            (&SHACL_VOCAB.xone, |ids| {
+                Constraint::Xone(XoneConstraint::new(ids))
+            }),
+        ];
+        for (predicate, build) in lists {
+            for object in objects(predicate) {
+                let ids = parse_rdf_list_to_terms(graph, &object)?
+                    .iter()
+                    .map(|member| self.shape_reference(graph, member, base, depth))
+                    .collect::<Result<Vec<_>>>()?;
+                shape.add_further_constraint(build(ids));
+            }
+        }
+
+        let qualified = objects(&SHACL_VOCAB.qualified_value_shape);
+        if !qualified.is_empty() {
+            let count = |predicate: &NamedNode| -> Result<Option<u32>> {
+                get_integer_object(graph, subject, predicate)?
+                    .map(|count| {
+                        u32::try_from(count).map_err(|_| {
+                            ShaclError::ShapeParsing(format!(
+                                "{} of shape {base} is out of range: {count}",
+                                predicate.as_str()
+                            ))
+                        })
+                    })
+                    .transpose()
+            };
+            let min = count(&SHACL_VOCAB.qualified_min_count)?;
+            let max = count(&SHACL_VOCAB.qualified_max_count)?;
+            let disjoint =
+                get_boolean_object(graph, subject, &SHACL_VOCAB.qualified_value_shapes_disjoint)?
+                    .unwrap_or(false);
+            for object in qualified {
+                let id = self.shape_reference(graph, &Term::from(object), base, depth)?;
+                let mut constraint = QualifiedValueShapeConstraint::new(id)
+                    .with_qualified_value_shapes_disjoint(disjoint);
+                constraint.qualified_min_count = min;
+                constraint.qualified_max_count = max;
+                shape.add_further_constraint(Constraint::QualifiedValueShape(constraint));
+            }
+        }
         Ok(())
+    }
+
+    /// The identifier of the shape a term stands for.
+    fn shape_reference(
+        &mut self,
+        graph: &Graph,
+        term: &Term,
+        base: &str,
+        depth: usize,
+    ) -> Result<ShapeId> {
+        match term {
+            Term::NamedNode(node) => Ok(ShapeId::new(node.as_str())),
+            Term::BlankNode(node) => self.parse_inline_shape(graph, node, base, depth),
+            _ => Err(ShaclError::ShapeParsing(format!(
+                "shape {base} refers to {term}, which cannot be a shape"
+            ))),
+        }
+    }
+
+    /// Parse a shape written as a blank node, once, and return its identifier.
+    fn parse_inline_shape(
+        &mut self,
+        graph: &Graph,
+        blank_node: &BlankNode,
+        base: &str,
+        depth: usize,
+    ) -> Result<ShapeId> {
+        if let Some(id) = self.inline_shape_ids.get(blank_node) {
+            return Ok(id.clone());
+        }
+        if depth >= self.max_depth {
+            return Err(ShaclError::ShapeParsing(format!(
+                "Maximum parsing depth {} exceeded for an inline shape of {base}",
+                self.max_depth
+            )));
+        }
+
+        let subject = Subject::BlankNode(blank_node.clone());
+        let shape_type = determine_shape_type(graph, &subject)?;
+        let kind = match shape_type {
+            ShapeType::PropertyShape => "property",
+            ShapeType::NodeShape => "shape",
+        };
+        let id = ShapeId::new(format!("{base}#_{kind}_{}", self.blank_node_counter));
+        self.blank_node_counter += 1;
+        // Known before its body is parsed, because blank nodes can form a circle.
+        self.inline_shape_ids.insert(blank_node.clone(), id.clone());
+
+        let mut shape = Shape::new(id.clone(), shape_type);
+        self.parse_shape_body(graph, &subject, base, &mut shape, depth + 1)?;
+        self.inline_shapes.push(shape);
+        Ok(id)
     }
 
     fn parse_targets_from_graph(
@@ -403,39 +557,37 @@ impl ShapeParser {
     fn parse_shape_metadata_from_graph(
         &self,
         graph: &Graph,
-        shape_node: &NamedNode,
+        shape_subject: &Subject,
         shape: &mut Shape,
     ) -> Result<()> {
-        let shape_subject = Subject::NamedNode(shape_node.clone());
-
-        if let Some(label) = get_string_object(graph, &shape_subject, &SHACL_VOCAB.label)? {
+        if let Some(label) = get_string_object(graph, shape_subject, &SHACL_VOCAB.label)? {
             shape.label = Some(label);
         }
 
         if let Some(description) =
-            get_string_object(graph, &shape_subject, &SHACL_VOCAB.description)?
+            get_string_object(graph, shape_subject, &SHACL_VOCAB.description)?
         {
             shape.description = Some(description);
         }
 
-        if let Some(order) = get_integer_object(graph, &shape_subject, &SHACL_VOCAB.order)? {
+        if let Some(order) = get_integer_object(graph, shape_subject, &SHACL_VOCAB.order)? {
             shape.order = Some(order as i32);
         }
 
         if let Some(deactivated) =
-            get_boolean_object(graph, &shape_subject, &SHACL_VOCAB.deactivated)?
+            get_boolean_object(graph, shape_subject, &SHACL_VOCAB.deactivated)?
         {
             shape.deactivated = deactivated;
         }
 
         if let Some((message, lang_tag)) =
-            get_string_with_language(graph, &shape_subject, &SHACL_VOCAB.message)?
+            get_string_with_language(graph, shape_subject, &SHACL_VOCAB.message)?
         {
             shape.messages.insert(lang_tag, message);
         }
 
         if let Some(severity_iri) =
-            get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.severity)?
+            get_named_node_object(graph, shape_subject, &SHACL_VOCAB.severity)?
         {
             shape.severity = parse_severity(&severity_iri)?;
         }
@@ -446,112 +598,65 @@ impl ShapeParser {
     fn parse_property_shapes_from_graph(
         &mut self,
         graph: &Graph,
-        shape_node: &NamedNode,
+        subject: &Subject,
+        base: &str,
         parent_shape: &mut Shape,
+        depth: usize,
     ) -> Result<()> {
-        let shape_subject = Subject::NamedNode(shape_node.clone());
-
-        let property_triples = graph.query_triples(
-            Some(&shape_subject),
-            Some(&Predicate::NamedNode(SHACL_VOCAB.property.clone())),
-            None,
-        );
-
-        for triple in property_triples {
-            match triple.object() {
+        let property = Predicate::NamedNode(SHACL_VOCAB.property.clone());
+        for triple in graph.query_triples(Some(subject), Some(&property), None) {
+            let id = match triple.object() {
                 Object::BlankNode(blank_node) => {
-                    let generated_iri = format!(
-                        "{}#_property_{}",
-                        shape_node.as_str(),
-                        self.blank_node_counter
-                    );
-                    self.blank_node_counter += 1;
-
-                    let property_shape =
-                        self.parse_blank_node_property_shape(graph, blank_node, &generated_iri)?;
-
-                    parent_shape
-                        .property_shapes
-                        .push(ShapeId::new(&generated_iri));
-
-                    self.inline_property_shapes.push(property_shape);
+                    let path = Predicate::NamedNode(SHACL_VOCAB.path.clone());
+                    let blank_subject = Subject::BlankNode(blank_node.clone());
+                    if graph
+                        .query_triples(Some(&blank_subject), Some(&path), None)
+                        .is_empty()
+                    {
+                        return Err(ShaclError::ShapeParsing(format!(
+                            "A property shape of {base} is missing sh:path"
+                        )));
+                    }
+                    self.parse_inline_shape(graph, blank_node, base, depth)?
                 }
-                Object::NamedNode(property_shape_node) => {
-                    parent_shape
-                        .property_shapes
-                        .push(ShapeId::new(property_shape_node.as_str()));
-                    tracing::debug!(
-                        "Found named property shape reference: {}",
-                        property_shape_node.as_str()
-                    );
-                }
+                Object::NamedNode(node) => ShapeId::new(node.as_str()),
                 _ => {
                     tracing::warn!("Unexpected object type for sh:property");
+                    continue;
                 }
-            }
+            };
+            parent_shape.property_shapes.push(id);
         }
-
         Ok(())
     }
+}
 
-    fn parse_blank_node_property_shape(
-        &mut self,
-        graph: &Graph,
-        blank_node: &BlankNode,
-        generated_iri: &str,
-    ) -> Result<Shape> {
-        let blank_subject = Subject::BlankNode(blank_node.clone());
-
-        let mut shape = Shape::new(ShapeId::new(generated_iri), ShapeType::PropertyShape);
-
-        if let Some(path) = self.parse_property_path_for_blank_node(graph, &blank_subject)? {
-            shape.path = Some(path);
-        } else {
-            return Err(ShaclError::ShapeParsing(format!(
-                "PropertyShape {} is missing sh:path",
-                generated_iri
-            )));
-        }
-
-        parse_constraints_from_blank_node(graph, &blank_subject, &mut shape)?;
-        parse_metadata_from_blank_node(graph, &blank_subject, &mut shape)?;
-
-        tracing::debug!(
-            "Parsed inline PropertyShape {} with {} constraints",
-            generated_iri,
-            shape.constraints.len()
-        );
-
-        Ok(shape)
+/// Parse `sh:closed`: only the properties with a property shape on this shape, and
+/// those in `sh:ignoredProperties`, are allowed.
+fn parse_closed(graph: &Graph, subject: &Subject, shape: &mut Shape) -> Result<()> {
+    if get_boolean_object(graph, subject, &SHACL_VOCAB.closed)? != Some(true) {
+        return Ok(());
     }
-
-    fn parse_property_path_for_blank_node(
-        &self,
-        graph: &Graph,
-        blank_subject: &Subject,
-    ) -> Result<Option<PropertyPath>> {
-        let path_triples = graph.query_triples(
-            Some(blank_subject),
-            Some(&Predicate::NamedNode(SHACL_VOCAB.path.clone())),
-            None,
-        );
-
-        for triple in path_triples {
-            match triple.object() {
-                Object::NamedNode(path_node) => {
-                    return Ok(Some(PropertyPath::Predicate(path_node.clone())));
-                }
-                Object::BlankNode(path_blank) => {
-                    let path =
-                        parse_property_path_object(graph, &Object::BlankNode(path_blank.clone()))?;
-                    return Ok(Some(path));
-                }
-                _ => {}
+    let property = Predicate::NamedNode(SHACL_VOCAB.property.clone());
+    let path = Predicate::NamedNode(SHACL_VOCAB.path.clone());
+    let mut allowed = Vec::new();
+    for triple in graph.query_triples(Some(subject), Some(&property), None) {
+        let property_shape = match triple.object() {
+            Object::NamedNode(node) => Subject::NamedNode(node.clone()),
+            Object::BlankNode(node) => Subject::BlankNode(node.clone()),
+            _ => continue,
+        };
+        for triple in graph.query_triples(Some(&property_shape), Some(&path), None) {
+            if let Object::NamedNode(node) = triple.object() {
+                allowed.push(Term::NamedNode(node.clone()));
             }
         }
-
-        Ok(None)
     }
+    let mut constraint = ClosedConstraint::new(allowed);
+    constraint.ignore_properties =
+        parse_rdf_list_as_terms(graph, subject, &SHACL_VOCAB.ignored_properties)?;
+    shape.add_further_constraint(Constraint::Closed(constraint));
+    Ok(())
 }
 
 impl Default for ShapeParser {

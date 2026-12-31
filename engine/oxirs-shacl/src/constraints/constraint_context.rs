@@ -35,6 +35,9 @@ pub struct ConstraintContext {
 
     /// Reference to shapes registry for qualified constraint validation
     pub shapes_registry: Option<std::sync::Arc<IndexMap<ShapeId, crate::Shape>>>,
+
+    /// The named graph being validated, or `None` for the default graph
+    pub graph_name: Option<String>,
 }
 
 impl ConstraintContext {
@@ -48,6 +51,7 @@ impl ConstraintContext {
             custom_context: HashMap::new(),
             allowed_properties: Vec::new(),
             shapes_registry: None,
+            graph_name: None,
         }
     }
 
@@ -76,6 +80,12 @@ impl ConstraintContext {
         shapes_registry: std::sync::Arc<IndexMap<ShapeId, crate::Shape>>,
     ) -> Self {
         self.shapes_registry = Some(shapes_registry);
+        self
+    }
+
+    /// Set the named graph being validated; `None` is the default graph.
+    pub fn with_graph_name(mut self, graph_name: Option<&str>) -> Self {
+        self.graph_name = graph_name.map(str::to_string);
         self
     }
 

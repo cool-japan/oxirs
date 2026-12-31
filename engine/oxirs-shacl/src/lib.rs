@@ -476,6 +476,20 @@ impl ConstraintComponentId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The key of the `number`th constraint of this component on one shape. The
+    /// space cannot be part of an IRI, so [`Self::component`] can undo it.
+    fn numbered(&self, number: usize) -> Self {
+        ConstraintComponentId(format!("{} {number}", self.0))
+    }
+
+    /// The component a key of [`Shape::constraints`] stands for.
+    pub(crate) fn component(self) -> Self {
+        match self.0.split_once(' ') {
+            Some((component, _)) => ConstraintComponentId(component.to_string()),
+            None => self,
+        }
+    }
 }
 
 impl fmt::Display for ConstraintComponentId {
@@ -626,6 +640,20 @@ impl Shape {
     /// Inserting twice with the same `component_id` overwrites the previous value.
     pub fn add_constraint(&mut self, component_id: ConstraintComponentId, constraint: Constraint) {
         self.constraints.insert(component_id, constraint);
+    }
+
+    /// Attach a constraint, keeping those of the same component that are already
+    /// there. A shape may have several `sh:node`, `sh:not`, `sh:or` and so on,
+    /// and all of them apply. Violations name the component itself for each.
+    pub fn add_further_constraint(&mut self, constraint: Constraint) {
+        let component = constraint.component_id();
+        let mut key = component.clone();
+        let mut number = 2;
+        while self.constraints.contains_key(&key) {
+            key = component.numbered(number);
+            number += 1;
+        }
+        self.constraints.insert(key, constraint);
     }
 
     /// Append a target declaration (`sh:targetClass`, `sh:targetNode`, …) to this shape.

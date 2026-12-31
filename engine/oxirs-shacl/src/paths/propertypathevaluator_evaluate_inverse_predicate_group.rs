@@ -7,7 +7,8 @@
 use super::prelude::*;
 
 impl PropertyPathEvaluator {
-    /// Evaluate inverse of a simple predicate
+    /// Evaluate an inverse predicate path: the subjects of
+    /// `?value predicate start_node`. See [`Self::evaluate_predicate`].
     pub(super) fn evaluate_inverse_predicate(
         &self,
         store: &dyn Store,
@@ -15,56 +16,28 @@ impl PropertyPathEvaluator {
         predicate: &NamedNode,
         graph_name: Option<&str>,
     ) -> Result<Vec<Term>> {
-        let mut values = Vec::new();
-        let query = if let Some(graph) = graph_name {
-            format!(
-                r#"
-                SELECT DISTINCT ?value WHERE {{
-                    GRAPH <{}> {{
-                        ?value <{}> {} .
-                    }}
-                }}
-            "#,
-                graph,
-                predicate.as_str(),
-                format_term_for_sparql(start_node)?
-            )
-        } else {
-            format!(
-                r#"
-                SELECT DISTINCT ?value WHERE {{
-                    ?value <{}> {} .
-                }}
-            "#,
-                predicate.as_str(),
-                format_term_for_sparql(start_node)?
-            )
+        use oxirs_core::model::{Object, Predicate};
+        let object = match start_node {
+            Term::NamedNode(node) => Object::NamedNode(node.clone()),
+            Term::BlankNode(node) => Object::BlankNode(node.clone()),
+            Term::Literal(literal) => Object::Literal(literal.clone()),
+            Term::Variable(_) | Term::QuotedTriple(_) => {
+                return Err(ShaclError::PropertyPath(
+                    "Invalid object term for inverse predicate path".to_string(),
+                ));
+            }
         };
-        match self.execute_path_query(store, &query) {
-            Ok(results) => {
-                if let oxirs_core::query::QueryResult::Select {
-                    variables: _,
-                    bindings,
-                } = results
-                {
-                    for binding in bindings {
-                        if let Some(value) = binding.get("value") {
-                            values.push(value.clone());
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::error!("Failed to execute inverse predicate path query: {}", e);
-                values = self
-                    .evaluate_inverse_predicate_direct(store, start_node, predicate, graph_name)?;
-            }
-        }
-        tracing::debug!(
-            "Found {} values for inverse predicate path {}",
-            values.len(),
-            predicate.as_str()
-        );
-        Ok(values)
+        let quads = store
+            .find_quads(
+                None,
+                Some(&Predicate::NamedNode(predicate.clone())),
+                Some(&object),
+                Some(&graph_to_search(graph_name)?),
+            )
+            .map_err(ShaclError::Core)?;
+        Ok(quads
+            .into_iter()
+            .map(|quad| Term::from(quad.subject().clone()))
+            .collect())
     }
 }

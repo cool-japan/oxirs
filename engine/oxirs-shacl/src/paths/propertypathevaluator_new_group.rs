@@ -59,20 +59,7 @@ impl PropertyPathEvaluator {
             }
         }
         self.stats.cache_misses += 1;
-        let result = if path.can_use_sparql_path() {
-            match self.evaluate_path_with_sparql(store, start_node, path, graph_name) {
-                Ok(results) => results,
-                Err(e) => {
-                    tracing::debug!(
-                        "SPARQL property path failed, falling back to programmatic evaluation: {}",
-                        e
-                    );
-                    self.evaluate_path_impl(store, start_node, path, graph_name, 0)?
-                }
-            }
-        } else {
-            self.evaluate_path_impl(store, start_node, path, graph_name, 0)?
-        };
+        let result = self.evaluate_path_impl(store, start_node, path, graph_name, 0)?;
         if self.should_cache_result(&result) {
             let cached_result = CachedPathResult::new(result.clone());
             self.manage_cache_size(cache_key, cached_result);

@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use indexmap::IndexMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use oxirs_core::{
@@ -82,6 +82,10 @@ pub struct ValidationEngine<'a> {
     /// Reference to shapes to validate against
     shapes: &'a IndexMap<ShapeId, Shape>,
 
+    /// The same shapes, shared with every constraint context. Filled on first
+    /// use, because copying them once per constraint dominated validation time.
+    shapes_registry: OnceLock<Arc<IndexMap<ShapeId, Shape>>>,
+
     /// Validation configuration
     config: ValidationConfig,
 
@@ -121,6 +125,7 @@ impl<'a> ValidationEngine<'a> {
     pub fn new(shapes: &'a IndexMap<ShapeId, Shape>, config: ValidationConfig) -> Self {
         Self {
             shapes,
+            shapes_registry: OnceLock::new(),
             config,
             iri_resolver: IriResolver::new(),
             target_selector: TargetSelector::new(),
@@ -135,6 +140,18 @@ impl<'a> ValidationEngine<'a> {
         }
     }
 
+    /// Create an engine on shapes that are already shared, without copying them.
+    pub(crate) fn with_shared_shapes(
+        shapes: &'a Arc<IndexMap<ShapeId, Shape>>,
+        config: ValidationConfig,
+    ) -> Self {
+        let engine = Self::new(shapes, config);
+        Self {
+            shapes_registry: OnceLock::from(Arc::clone(shapes)),
+            ..engine
+        }
+    }
+
     /// Create a new validation engine with custom IRI resolver
     pub fn with_iri_resolver(
         shapes: &'a IndexMap<ShapeId, Shape>,
@@ -143,6 +160,7 @@ impl<'a> ValidationEngine<'a> {
     ) -> Self {
         Self {
             shapes,
+            shapes_registry: OnceLock::new(),
             config,
             iri_resolver,
             target_selector: TargetSelector::new(),
@@ -188,6 +206,14 @@ impl<'a> ValidationEngine<'a> {
     /// Returns the total count of shapes that this engine is configured to validate against.
     pub fn shape_count(&self) -> usize {
         self.shapes.len()
+    }
+
+    /// The shapes in the shared form a [`ConstraintContext`] carries.
+    fn shapes_registry(&self) -> Arc<IndexMap<ShapeId, Shape>> {
+        Arc::clone(
+            self.shapes_registry
+                .get_or_init(|| Arc::new(self.shapes.clone())),
+        )
     }
 
     /// Get a reference to all shapes
@@ -502,7 +528,7 @@ impl<'a> ValidationEngine<'a> {
         work_items: &mut Vec<ParallelWorkItem>,
     ) -> Result<()> {
         let resolved_constraints = self.resolve_inherited_constraints(&shape.id)?;
-        let shapes_registry = Arc::new(self.shapes.clone());
+        let shapes_registry = self.shapes_registry();
 
         let focus_nodes: Vec<Term> = if let Some(node) = focus_node_override {
             vec![node.clone()]
@@ -539,6 +565,9 @@ impl<'a> ValidationEngine<'a> {
 
                 for property_shape_id in &shape.property_shapes {
                     if let Some(property_shape) = self.shapes.get(property_shape_id).cloned() {
+                        if !property_shape.is_active() {
+                            continue;
+                        }
                         self.collect_shape_work_items(
                             store,
                             &property_shape,
@@ -561,6 +590,11 @@ impl<'a> ValidationEngine<'a> {
                 let values = self
                     .path_evaluator
                     .evaluate_path(store, &focus_node, path, None)?;
+                for (nested, node) in self.nested_property_checks(store, shape, &values, None)? {
+                    let mut own = nested.clone();
+                    own.property_shapes.clear();
+                    self.collect_shape_work_items(store, &own, Some(&node), work_items)?;
+                }
                 let context = ConstraintContext::new(focus_node.clone(), shape.id.clone())
                     .with_values(values)
                     .with_path(path.clone())
@@ -767,6 +801,9 @@ impl<'a> ValidationEngine<'a> {
                 if let Some(property_shape) = self.shapes.get(property_shape_id) {
                     // Clone the property shape to avoid borrow issues
                     let property_shape = property_shape.clone();
+                    if !property_shape.is_active() {
+                        continue;
+                    }
                     let property_report = self.validate_node_against_shape(
                         store,
                         &property_shape,
@@ -799,6 +836,17 @@ impl<'a> ValidationEngine<'a> {
                 for violation in constraint_results.into_iter().flatten() {
                     report.add_violation(violation);
                 }
+
+                // The property shapes of a property shape apply to its values.
+                for (nested, node) in
+                    self.nested_property_checks(store, shape, &values, graph_name)?
+                {
+                    let mut own = nested.clone();
+                    own.property_shapes.clear();
+                    report.merge_result(
+                        self.validate_node_against_shape(store, &own, &node, graph_name)?,
+                    );
+                }
             } else {
                 return Err(ShaclError::ValidationEngine(
                     "Property shape must have a property path".to_string(),
@@ -807,6 +855,49 @@ impl<'a> ValidationEngine<'a> {
         }
 
         Ok(report)
+    }
+
+    /// Every check that the `sh:property` links of a property shape lead to: each
+    /// property shape below `shape`, with each node it applies to. A pair is
+    /// listed once, so a circle in the shapes and the data ends.
+    fn nested_property_checks(
+        &mut self,
+        store: &dyn Store,
+        shape: &Shape,
+        values: &[Term],
+        graph_name: Option<&str>,
+    ) -> Result<Vec<(&'a Shape, Term)>> {
+        let shapes = self.shapes;
+        let mut seen = std::collections::HashSet::new();
+        let mut checks: Vec<(&'a Shape, Term)> = Vec::new();
+        let mut enter = |parent: &Shape, values: &[Term], checks: &mut Vec<(&'a Shape, Term)>| {
+            for id in &parent.property_shapes {
+                let Some(nested) = shapes.get(id) else {
+                    tracing::warn!("Property shape {} not found in shapes map", id.as_str());
+                    continue;
+                };
+                if !nested.is_active() {
+                    continue;
+                }
+                for value in values {
+                    if seen.insert((id.clone(), value.clone())) {
+                        checks.push((nested, value.clone()));
+                    }
+                }
+            }
+        };
+        enter(shape, values, &mut checks);
+        let mut next = 0;
+        while let Some((nested, node)) = checks.get(next).cloned() {
+            next += 1;
+            if let (false, Some(path)) = (nested.property_shapes.is_empty(), &nested.path) {
+                let values = self
+                    .path_evaluator
+                    .evaluate_path(store, &node, path, graph_name)?;
+                enter(nested, &values, &mut checks);
+            }
+        }
+        Ok(checks)
     }
 
     /// Check if validation should stop early
@@ -852,12 +943,16 @@ impl<'a> ValidationEngine<'a> {
             );
 
             // Create constraint context
-            let context = ConstraintContext::new(focus_node.clone(), shape.id.clone())
+            let mut context = ConstraintContext::new(focus_node.clone(), shape.id.clone())
                 .with_values(values.to_vec())
-                .with_shapes_registry(Arc::new(self.shapes.clone()));
+                .with_shapes_registry(self.shapes_registry())
+                .with_graph_name(graph_name);
+            if let Some(path) = path {
+                context = context.with_path(path.clone());
+            }
 
             let constraint_result =
-                self.validate_constraint(store, constraint, &context, path, graph_name)?;
+                self.validate_constraint(store, component_id, constraint, &context, path)?;
             tracing::trace!("validate_constraints: constraint result = {constraint_result:?}");
 
             match constraint_result {
@@ -886,7 +981,7 @@ impl<'a> ValidationEngine<'a> {
                     violating_value,
                     message,
                 } => {
-                    let violation = ValidationViolation::new(
+                    let mut violation = ValidationViolation::new(
                         focus_node.clone(),
                         shape.id.clone(),
                         component_id.clone(),
@@ -896,6 +991,9 @@ impl<'a> ValidationEngine<'a> {
                     .with_message(message.unwrap_or_else(|| {
                         format!("Constraint {} violated", component_id.as_str())
                     }));
+                    if let Some(path) = path {
+                        violation = violation.with_path(path.clone());
+                    }
 
                     results.push(Some(violation));
                 }
@@ -961,16 +1059,16 @@ impl<'a> ValidationEngine<'a> {
     fn validate_constraint(
         &mut self,
         store: &dyn Store,
+        component_id: &ConstraintComponentId,
         constraint: &Constraint,
         context: &ConstraintContext,
         path: Option<&PropertyPath>,
-        _graph_name: Option<&str>,
     ) -> Result<ConstraintEvaluationResult> {
         // Check cache first
         let cache_key = ConstraintCacheKey {
             focus_node: context.focus_node.clone(),
             shape_id: context.shape_id.clone(),
-            constraint_component_id: constraint.component_id(),
+            constraint_component_id: component_id.clone(),
             property_path: path.cloned(),
         };
 
@@ -1077,7 +1175,7 @@ fn evaluate_work_items_parallel(
                 details: _,
             } => {
                 let severity = item.constraint.severity().unwrap_or(item.shape_severity);
-                let violation = ValidationViolation::new(
+                let mut violation = ValidationViolation::new(
                     item.context.focus_node.clone(),
                     item.shape_id.clone(),
                     item.component_id.clone(),
@@ -1087,6 +1185,9 @@ fn evaluate_work_items_parallel(
                 .with_message(message.unwrap_or_else(|| {
                     format!("Constraint {} violated", item.component_id.as_str())
                 }));
+                if let Some(path) = &item.context.path {
+                    violation = violation.with_path(path.clone());
+                }
                 Ok(Some(violation))
             }
         }

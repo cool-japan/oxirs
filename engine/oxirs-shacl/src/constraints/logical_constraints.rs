@@ -17,8 +17,8 @@
 use super::constraint_context::{ConstraintContext, ConstraintEvaluationResult};
 use super::shape_constraints::EvaluationComplexity;
 use crate::{
-    optimization::NegationOptimizer, validation::ValidationEngine, Result, ShaclError, ShapeId,
-    ValidationConfig,
+    optimization::NegationOptimizer, validation::nested::conforms_to_referenced_shape, Result,
+    ShaclError, ShapeId,
 };
 use oxirs_core::{model::Term, Store};
 use serde::{Deserialize, Serialize};
@@ -200,32 +200,7 @@ impl NotConstraint {
         store: &dyn Store,
         context: &ConstraintContext,
     ) -> Result<bool> {
-        // Use shapes_registry from context when available
-        if let Some(shapes_registry) = &context.shapes_registry {
-            if let Some(shape_def) = shapes_registry.get(&self.shape) {
-                let config = ValidationConfig::default();
-                let mut temp_shapes = indexmap::IndexMap::new();
-                temp_shapes.insert(self.shape.clone(), shape_def.clone());
-                let mut validator = ValidationEngine::new(&temp_shapes, config);
-                return match validator.validate_node_against_shape(store, shape_def, value, None) {
-                    Ok(report) => Ok(report.conforms()),
-                    Err(_) => Ok(false),
-                };
-            }
-            // Registry is present but does not contain this shape: we cannot
-            // know whether `value` conforms, so fail loudly.
-            return Err(ShaclError::ValidationEngine(format!(
-                "Negated shape '{}' not found in shapes registry",
-                self.shape.as_str()
-            )));
-        }
-
-        // No shapes registry available at all: we cannot know whether `value`
-        // conforms to `self.shape`, so fail loudly rather than fabricate a
-        // pass/fail result via a hardcoded shape-name substring match.
-        Err(ShaclError::ValidationEngine(
-            "Shapes registry not available in constraint context".to_string(),
-        ))
+        conforms_to_referenced_shape(context, &self.shape, value, store, "sh:not")
     }
 
     /// Get performance metrics for negation constraint evaluation
@@ -463,32 +438,7 @@ impl AndConstraint {
         store: &dyn Store,
         context: &ConstraintContext,
     ) -> Result<bool> {
-        // Use shapes_registry from context when available
-        if let Some(shapes_registry) = &context.shapes_registry {
-            if let Some(shape_def) = shapes_registry.get(shape_id) {
-                let config = ValidationConfig::default();
-                let mut temp_shapes = indexmap::IndexMap::new();
-                temp_shapes.insert(shape_id.clone(), shape_def.clone());
-                let mut validator = ValidationEngine::new(&temp_shapes, config);
-                return match validator.validate_node_against_shape(store, shape_def, value, None) {
-                    Ok(report) => Ok(report.conforms()),
-                    Err(_) => Ok(false),
-                };
-            }
-            // Registry is present but does not contain this shape: we cannot
-            // know whether `value` conforms, so fail loudly.
-            return Err(ShaclError::ValidationEngine(format!(
-                "Shape '{}' referenced by sh:and not found in shapes registry",
-                shape_id.as_str()
-            )));
-        }
-
-        // No shapes registry available at all: we cannot know whether `value`
-        // conforms to `shape_id`, so fail loudly rather than fabricate a
-        // pass/fail result via a hardcoded shape-name substring match.
-        Err(ShaclError::ValidationEngine(
-            "Shapes registry not available in constraint context".to_string(),
-        ))
+        conforms_to_referenced_shape(context, shape_id, value, store, "sh:and")
     }
 
     /// Get performance metrics for AND constraint evaluation
@@ -758,32 +708,7 @@ impl OrConstraint {
         store: &dyn Store,
         context: &ConstraintContext,
     ) -> Result<bool> {
-        // Use shapes_registry from context when available
-        if let Some(shapes_registry) = &context.shapes_registry {
-            if let Some(shape_def) = shapes_registry.get(shape_id) {
-                let config = ValidationConfig::default();
-                let mut temp_shapes = indexmap::IndexMap::new();
-                temp_shapes.insert(shape_id.clone(), shape_def.clone());
-                let mut validator = ValidationEngine::new(&temp_shapes, config);
-                return match validator.validate_node_against_shape(store, shape_def, value, None) {
-                    Ok(report) => Ok(report.conforms()),
-                    Err(_) => Ok(false),
-                };
-            }
-            // Registry is present but does not contain this shape: we cannot
-            // know whether `value` conforms, so fail loudly.
-            return Err(ShaclError::ValidationEngine(format!(
-                "Shape '{}' referenced by sh:or not found in shapes registry",
-                shape_id.as_str()
-            )));
-        }
-
-        // No shapes registry available at all: we cannot know whether `value`
-        // conforms to `shape_id`, so fail loudly rather than fabricate a
-        // pass/fail result via a hardcoded shape-name substring match.
-        Err(ShaclError::ValidationEngine(
-            "Shapes registry not available in constraint context".to_string(),
-        ))
+        conforms_to_referenced_shape(context, shape_id, value, store, "sh:or")
     }
 
     /// Get performance metrics for OR constraint evaluation
@@ -1104,32 +1029,7 @@ impl XoneConstraint {
         store: &dyn Store,
         context: &ConstraintContext,
     ) -> Result<bool> {
-        // Use shapes_registry from context when available
-        if let Some(shapes_registry) = &context.shapes_registry {
-            if let Some(shape_def) = shapes_registry.get(shape_id) {
-                let config = ValidationConfig::default();
-                let mut temp_shapes = indexmap::IndexMap::new();
-                temp_shapes.insert(shape_id.clone(), shape_def.clone());
-                let mut validator = ValidationEngine::new(&temp_shapes, config);
-                return match validator.validate_node_against_shape(store, shape_def, value, None) {
-                    Ok(report) => Ok(report.conforms()),
-                    Err(_) => Ok(false),
-                };
-            }
-            // Registry is present but does not contain this shape: we cannot
-            // know whether `value` conforms, so fail loudly.
-            return Err(ShaclError::ValidationEngine(format!(
-                "Shape '{}' referenced by sh:xone not found in shapes registry",
-                shape_id.as_str()
-            )));
-        }
-
-        // No shapes registry available at all: we cannot know whether `value`
-        // conforms to `shape_id`, so fail loudly rather than fabricate a
-        // pass/fail result via a hardcoded shape-name substring match.
-        Err(ShaclError::ValidationEngine(
-            "Shapes registry not available in constraint context".to_string(),
-        ))
+        conforms_to_referenced_shape(context, shape_id, value, store, "sh:xone")
     }
 
     /// Get performance metrics for XONE constraint evaluation

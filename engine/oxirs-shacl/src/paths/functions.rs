@@ -24,6 +24,17 @@ pub fn format_term_for_sparql(term: &Term) -> Result<String> {
         )),
     }
 }
+/// The graph to look triples up in: the named one, or the default graph.
+pub(crate) fn graph_to_search(graph_name: Option<&str>) -> Result<oxirs_core::model::GraphName> {
+    use oxirs_core::model::GraphName;
+    match graph_name {
+        Some(name) => oxirs_core::model::NamedNode::new(name)
+            .map(GraphName::NamedNode)
+            .map_err(|e| ShaclError::Core(oxirs_core::OxirsError::Parse(e.to_string()))),
+        None => Ok(GraphName::DefaultGraph),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::prelude::*;

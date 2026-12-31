@@ -1017,7 +1017,7 @@ fn and_conforming() {
     let mut v = Validator::new();
 
     // component A: minLength 3
-    let mut shape_a = Shape::property_shape(sid(&ex("AndA")), prop_path(EX_NAME));
+    let mut shape_a = Shape::node_shape(sid(&ex("AndA")));
     shape_a.add_constraint(
         cid("sh:MinLengthConstraintComponent"),
         Constraint::MinLength(MinLengthConstraint { min_length: 3 }),
@@ -1025,7 +1025,7 @@ fn and_conforming() {
     v.add_shape(shape_a).expect("add shape_a");
 
     // component B: maxLength 10
-    let mut shape_b = Shape::property_shape(sid(&ex("AndB")), prop_path(EX_NAME));
+    let mut shape_b = Shape::node_shape(sid(&ex("AndB")));
     shape_b.add_constraint(
         cid("sh:MaxLengthConstraintComponent"),
         Constraint::MaxLength(MaxLengthConstraint { max_length: 10 }),
@@ -1060,14 +1060,14 @@ fn and_non_conforming() {
 
     let mut v = Validator::new();
 
-    let mut shape_a = Shape::property_shape(sid(&ex("AndA2")), prop_path(EX_NAME));
+    let mut shape_a = Shape::node_shape(sid(&ex("AndA2")));
     shape_a.add_constraint(
         cid("sh:MinLengthConstraintComponent"),
         Constraint::MinLength(MinLengthConstraint { min_length: 3 }),
     );
     v.add_shape(shape_a).expect("add shape_a2");
 
-    let mut shape_b = Shape::property_shape(sid(&ex("AndB2")), prop_path(EX_NAME));
+    let mut shape_b = Shape::node_shape(sid(&ex("AndB2")));
     shape_b.add_constraint(
         cid("sh:MaxLengthConstraintComponent"),
         Constraint::MaxLength(MaxLengthConstraint { max_length: 10 }),
@@ -1106,7 +1106,7 @@ fn or_conforming() {
     let mut v = Validator::new();
 
     // OrA: nodeKind Iri
-    let mut shape_or_a = Shape::property_shape(sid(&ex("OrA")), prop_path(EX_NAME));
+    let mut shape_or_a = Shape::node_shape(sid(&ex("OrA")));
     shape_or_a.add_constraint(
         cid("sh:NodeKindConstraintComponent"),
         Constraint::NodeKind(NodeKindConstraint {
@@ -1116,7 +1116,7 @@ fn or_conforming() {
     v.add_shape(shape_or_a).expect("add or_a");
 
     // OrB: nodeKind Literal
-    let mut shape_or_b = Shape::property_shape(sid(&ex("OrB")), prop_path(EX_NAME));
+    let mut shape_or_b = Shape::node_shape(sid(&ex("OrB")));
     shape_or_b.add_constraint(
         cid("sh:NodeKindConstraintComponent"),
         Constraint::NodeKind(NodeKindConstraint {
@@ -1153,7 +1153,7 @@ fn or_non_conforming() {
     let mut v = Validator::new();
 
     // OrC: nodeKind Iri
-    let mut shape_or_c = Shape::property_shape(sid(&ex("OrC")), prop_path(EX_KNOWS));
+    let mut shape_or_c = Shape::node_shape(sid(&ex("OrC")));
     shape_or_c.add_constraint(
         cid("sh:NodeKindConstraintComponent"),
         Constraint::NodeKind(NodeKindConstraint {
@@ -1163,7 +1163,7 @@ fn or_non_conforming() {
     v.add_shape(shape_or_c).expect("add or_c");
 
     // OrD: nodeKind BlankNode
-    let mut shape_or_d = Shape::property_shape(sid(&ex("OrD")), prop_path(EX_KNOWS));
+    let mut shape_or_d = Shape::node_shape(sid(&ex("OrD")));
     shape_or_d.add_constraint(
         cid("sh:NodeKindConstraintComponent"),
         Constraint::NodeKind(NodeKindConstraint {
@@ -1200,7 +1200,7 @@ fn not_conforming() {
     let mut v = Validator::new();
 
     // Negated shape: maxLength 2 (TooShort)
-    let mut neg_shape = Shape::property_shape(sid(&ex("TooShort")), prop_path(EX_NAME));
+    let mut neg_shape = Shape::node_shape(sid(&ex("TooShort")));
     neg_shape.add_constraint(
         cid("sh:MaxLengthConstraintComponent"),
         Constraint::MaxLength(MaxLengthConstraint { max_length: 2 }),
@@ -1237,7 +1237,7 @@ fn not_non_conforming() {
 
     let mut v = Validator::new();
 
-    let mut neg_shape2 = Shape::property_shape(sid(&ex("TooShort2")), prop_path(EX_NAME));
+    let mut neg_shape2 = Shape::node_shape(sid(&ex("TooShort2")));
     neg_shape2.add_constraint(
         cid("sh:MaxLengthConstraintComponent"),
         Constraint::MaxLength(MaxLengthConstraint { max_length: 2 }),
@@ -1273,14 +1273,14 @@ fn xone_conforming() {
 
     let mut v = Validator::new();
 
-    let mut xone_a = Shape::property_shape(sid(&ex("XoneA")), prop_path(EX_NAME));
+    let mut xone_a = Shape::node_shape(sid(&ex("XoneA")));
     xone_a.add_constraint(
         cid("sh:MinLengthConstraintComponent"),
         Constraint::MinLength(MinLengthConstraint { min_length: 3 }),
     );
     v.add_shape(xone_a).expect("add xone_a");
 
-    let mut xone_b = Shape::property_shape(sid(&ex("XoneB")), prop_path(EX_NAME));
+    let mut xone_b = Shape::node_shape(sid(&ex("XoneB")));
     xone_b.add_constraint(
         cid("sh:MaxLengthConstraintComponent"),
         Constraint::MaxLength(MaxLengthConstraint { max_length: 2 }),
@@ -1327,14 +1327,14 @@ fn xone_non_conforming() {
 
     let mut v = Validator::new();
 
-    let mut xone_c = Shape::property_shape(sid(&ex("XoneC")), prop_path(EX_NAME));
+    let mut xone_c = Shape::node_shape(sid(&ex("XoneC")));
     xone_c.add_constraint(
         cid("sh:MinLengthConstraintComponent"),
         Constraint::MinLength(MinLengthConstraint { min_length: 3 }),
     );
     v.add_shape(xone_c).expect("add xone_c");
 
-    let mut xone_d = Shape::property_shape(sid(&ex("XoneD")), prop_path(EX_NAME));
+    let mut xone_d = Shape::node_shape(sid(&ex("XoneD")));
     xone_d.add_constraint(
         cid("sh:MinLengthConstraintComponent"),
         Constraint::MinLength(MinLengthConstraint { min_length: 5 }),

@@ -15,7 +15,10 @@
 //! | `sh:closed`                | §4.8.1       | [`ClosedConstraint`]                         |
 
 use super::constraint_context::{ConstraintContext, ConstraintEvaluationResult};
-use crate::{validation::ValidationEngine, Result, ShaclError, ShapeId, ValidationConfig};
+use crate::validation::nested::{
+    conforms_to_referenced_shape, referenced_shape, validate_against_referenced_shape,
+};
+use crate::{Constraint, Result, ShaclError, ShapeId};
 use oxirs_core::{model::Term, Store, Subject};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -81,41 +84,7 @@ impl NodeConstraint {
         store: &dyn Store,
         context: &ConstraintContext,
     ) -> Result<bool> {
-        // Get the shape definition from the validation context
-        if let Some(shapes_registry) = &context.shapes_registry {
-            if let Some(shape_def) = shapes_registry.get(&self.shape) {
-                // Create a temporary validation engine for this shape validation
-                let config = ValidationConfig::default();
-                let mut temp_shapes = indexmap::IndexMap::new();
-                temp_shapes.insert(self.shape.clone(), shape_def.clone());
-
-                let mut validator = ValidationEngine::new(&temp_shapes, config);
-
-                // Validate the value against the shape
-                match validator.validate_node_against_shape(store, shape_def, value, None) {
-                    Ok(report) => {
-                        // Check if validation passed (no violations)
-                        Ok(report.conforms())
-                    }
-                    Err(e) => {
-                        // If validation failed due to error, consider it non-conforming
-                        tracing::warn!("Node shape validation error: {}", e);
-                        Ok(false)
-                    }
-                }
-            } else {
-                // Shape not found - cannot validate
-                Err(ShaclError::ShapeParsing(format!(
-                    "Node shape '{}' not found in shapes collection",
-                    self.shape.as_str()
-                )))
-            }
-        } else {
-            // No shapes registry available - cannot validate
-            Err(ShaclError::ValidationEngine(
-                "Shapes registry not available in constraint context".to_string(),
-            ))
-        }
+        conforms_to_referenced_shape(context, &self.shape, value, store, "sh:node")
     }
 }
 
@@ -153,73 +122,28 @@ impl PropertyConstraint {
         //
         // The property constraint evaluates the property shape against the focus node
 
-        // Get the property shape definition
-        if let Some(shapes_registry) = &context.shapes_registry {
-            if let Some(property_shape) = shapes_registry.get(&self.shape) {
-                // Create a temporary validation engine for this property shape validation
-                let config = ValidationConfig::default();
-                let mut temp_shapes = indexmap::IndexMap::new();
-                temp_shapes.insert(self.shape.clone(), property_shape.clone());
-
-                let mut validator = ValidationEngine::new(&temp_shapes, config);
-
-                // Validate the focus node against the property shape
-                // The property shape will define which property to check and what constraints to apply
-                match validator.validate_node_against_shape(
-                    store,
-                    property_shape,
-                    &context.focus_node,
-                    None,
-                ) {
-                    Ok(report) => {
-                        if !report.conforms() {
-                            // Property shape validation failed
-                            // Extract the first violation message for clarity
-                            let violation_msg = report
-                                .violations()
-                                .first()
-                                .and_then(|v| v.message().as_ref())
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    format!(
-                                        "Focus node does not conform to property shape '{}'",
-                                        self.shape.as_str()
-                                    )
-                                });
-
-                            return Ok(ConstraintEvaluationResult::violated(
-                                Some(context.focus_node.clone()),
-                                Some(violation_msg),
-                            ));
-                        }
-                        Ok(ConstraintEvaluationResult::satisfied())
-                    }
-                    Err(e) => {
-                        // Validation error - treat as violation
-                        tracing::warn!("Property shape validation error: {}", e);
-                        Ok(ConstraintEvaluationResult::violated(
-                            Some(context.focus_node.clone()),
-                            Some(format!(
-                                "Error validating property shape '{}': {}",
-                                self.shape.as_str(),
-                                e
-                            )),
-                        ))
-                    }
-                }
-            } else {
-                // Property shape not found
-                Err(ShaclError::ShapeParsing(format!(
-                    "Property shape '{}' not found in shapes collection",
-                    self.shape.as_str()
-                )))
-            }
-        } else {
-            // No shapes registry available
-            Err(ShaclError::ValidationEngine(
-                "Shapes registry not available in constraint context".to_string(),
-            ))
+        let property_shape = referenced_shape(context, &self.shape, "sh:property")?;
+        let report =
+            validate_against_referenced_shape(context, property_shape, &context.focus_node, store)?;
+        if report.conforms() {
+            return Ok(ConstraintEvaluationResult::satisfied());
         }
+        // Report the first violation message for clarity
+        let message = report
+            .violations()
+            .first()
+            .and_then(|v| v.message().as_ref())
+            .cloned()
+            .unwrap_or_else(|| {
+                format!(
+                    "Focus node does not conform to property shape '{}'",
+                    self.shape.as_str()
+                )
+            });
+        Ok(ConstraintEvaluationResult::violated(
+            Some(context.focus_node.clone()),
+            Some(message),
+        ))
     }
 }
 
@@ -376,6 +300,38 @@ impl QualifiedValueShapeConstraint {
         Ok(ConstraintEvaluationResult::satisfied())
     }
 
+    /// The qualified shapes of the other property shapes beside this one, when
+    /// `sh:qualifiedValueShapesDisjoint` is set. A value that conforms to one of
+    /// them does not count.
+    fn sibling_shapes(&self, context: &ConstraintContext) -> Vec<ShapeId> {
+        let mut siblings = Vec::new();
+        let Some(registry) = &context.shapes_registry else {
+            return siblings;
+        };
+        if !self.qualified_value_shapes_disjoint {
+            return siblings;
+        }
+        for parent in registry.values() {
+            if !parent.property_shapes.contains(&context.shape_id) {
+                continue;
+            }
+            for beside in parent
+                .property_shapes
+                .iter()
+                .filter_map(|id| registry.get(id))
+            {
+                for constraint in beside.constraints.values() {
+                    if let Constraint::QualifiedValueShape(other) = constraint {
+                        if other.shape != self.shape && !siblings.contains(&other.shape) {
+                            siblings.push(other.shape.clone());
+                        }
+                    }
+                }
+            }
+        }
+        siblings
+    }
+
     /// Count values that conform to the qualified shape
     fn count_conforming_values(
         &self,
@@ -384,13 +340,24 @@ impl QualifiedValueShapeConstraint {
         context: &ConstraintContext,
     ) -> Result<u32> {
         let mut conforming_count = 0;
+        let siblings = self.sibling_shapes(context);
         tracing::trace!("count_conforming_values: checking {} values", values.len());
 
         // For each value, check if it conforms to the qualified shape
         for (i, value) in values.iter().enumerate() {
             tracing::trace!("count_conforming_values: checking value[{i}] = {value:?}");
-            let conforms = self.value_conforms_to_shape(value, store, context)?;
+            let mut conforms = self.value_conforms_to_shape(value, store, context)?;
             tracing::trace!("count_conforming_values: value[{i}] conforms = {conforms}");
+            for sibling in &siblings {
+                conforms = conforms
+                    && !conforms_to_referenced_shape(
+                        context,
+                        sibling,
+                        value,
+                        store,
+                        "sh:qualifiedValueShapesDisjoint",
+                    )?;
+            }
             if conforms {
                 conforming_count += 1;
             }
@@ -412,71 +379,7 @@ impl QualifiedValueShapeConstraint {
             value,
             self.shape.as_str()
         );
-        tracing::trace!(
-            "value_conforms_to_shape: shapes_registry available = {}",
-            context.shapes_registry.is_some()
-        );
-
-        // Get the shape definition from the validation context
-        // We need access to the full shapes collection to validate properly
-        if let Some(shapes_registry) = &context.shapes_registry {
-            tracing::trace!(
-                "value_conforms_to_shape: shapes_registry has {} shapes",
-                shapes_registry.len()
-            );
-            if let Some(shape_def) = shapes_registry.get(&self.shape) {
-                tracing::trace!(
-                    "value_conforms_to_shape: found shape definition for {}",
-                    self.shape.as_str()
-                );
-                // Create a temporary validation engine for this shape validation
-                let config = ValidationConfig::default();
-                let mut temp_shapes = indexmap::IndexMap::new();
-                temp_shapes.insert(self.shape.clone(), shape_def.clone());
-
-                let mut validator = ValidationEngine::new(&temp_shapes, config);
-
-                // Validate the value against the shape
-                match validator.validate_node_against_shape(store, shape_def, value, None) {
-                    Ok(report) => {
-                        // Check if validation passed (no violations)
-                        let conforms = report.conforms();
-                        tracing::trace!(
-                            "value_conforms_to_shape: validation report conforms={}, violations={}",
-                            conforms,
-                            report.violation_count()
-                        );
-                        Ok(conforms)
-                    }
-                    Err(e) => {
-                        // If validation failed due to error, consider it non-conforming
-                        tracing::trace!("value_conforms_to_shape: validation error: {e}");
-                        Ok(false)
-                    }
-                }
-            } else {
-                // Shape not found - cannot validate
-                tracing::trace!(
-                    "value_conforms_to_shape: shape {} not found in registry",
-                    self.shape.as_str()
-                );
-                Err(ShaclError::ShapeParsing(format!(
-                    "Qualified shape '{}' not found in shapes collection",
-                    self.shape.as_str()
-                )))
-            }
-        } else {
-            tracing::trace!(
-                "value_conforms_to_shape: no shapes_registry, failing loud (no fabricated result)"
-            );
-            // No shapes registry available: we cannot know whether `value`
-            // conforms to `self.shape`, so fail loudly rather than fabricate
-            // a pass/fail result (matches NodeConstraint/PropertyConstraint's
-            // behavior for the same situation, see above).
-            Err(ShaclError::ValidationEngine(
-                "Shapes registry not available in constraint context".to_string(),
-            ))
-        }
+        conforms_to_referenced_shape(context, &self.shape, value, store, "sh:qualifiedValueShape")
     }
 
     /// Enhanced evaluation with disjoint checking
@@ -865,23 +768,44 @@ impl ClosedConstraint {
         context: &ConstraintContext,
         store: &dyn Store,
     ) -> Result<ConstraintEvaluationResult> {
-        // For closed constraint, we need to check that the focus node
-        // only has properties that are in the allowed list (or are ignored)
+        // A property shape is about the values of its path.
+        let nodes = match &context.path {
+            Some(_) => context.values.as_slice(),
+            None => std::slice::from_ref(&context.focus_node),
+        };
+        for node in nodes {
+            let result = self.evaluate_node(node, context, store)?;
+            if result.is_violated() {
+                return Ok(result);
+            }
+        }
+        Ok(ConstraintEvaluationResult::satisfied())
+    }
 
-        // Get all properties for the focus node
-        let focus_node_as_subject = match &context.focus_node {
+    /// Check that `node` only has properties that are allowed or ignored.
+    fn evaluate_node(
+        &self,
+        node: &Term,
+        context: &ConstraintContext,
+        store: &dyn Store,
+    ) -> Result<ConstraintEvaluationResult> {
+        let subject = match node {
             Term::NamedNode(node) => Subject::from(node.clone()),
             Term::BlankNode(node) => Subject::from(node.clone()),
+            // A literal has no properties at all.
+            Term::Literal(_) if context.path.is_some() => {
+                return Ok(ConstraintEvaluationResult::satisfied());
+            }
             _ => {
                 return Ok(ConstraintEvaluationResult::violated(
-                    Some(context.focus_node.clone()),
+                    Some(node.clone()),
                     Some("Focus node is not a valid subject for closed constraint".to_string()),
                 ));
             }
         };
 
-        // Find all quads where the focus node is the subject
-        let quads = store.find_quads(Some(&focus_node_as_subject), None, None, None)?;
+        let graph = crate::paths::functions::graph_to_search(context.graph_name.as_deref())?;
+        let quads = store.find_quads(Some(&subject), None, None, Some(&graph))?;
 
         // Extract all predicates (properties) used by the focus node
         let mut used_properties = HashSet::new();
@@ -1110,9 +1034,7 @@ mod tests {
         let c = ClosedConstraint::new(vec![]);
         let store = ConcreteStore::new().expect("store");
         // Literal as focus node is invalid subject
-        let ctx = ConstraintContext::new(plain_lit("invalid"), shape_id("http://example.org/S"))
-            .with_path(pred_path("http://example.org/prop"))
-            .with_values(vec![]);
+        let ctx = ConstraintContext::new(plain_lit("invalid"), shape_id("http://example.org/S"));
         let result = c.evaluate(&ctx, &store).expect("eval");
         assert!(
             result.is_violated(),
@@ -1132,7 +1054,7 @@ mod tests {
         store
             .insert_quad(Quad::new(subj, pred, obj, GraphName::DefaultGraph))
             .expect("insert");
-        let ctx = base_ctx(vec![]);
+        let ctx = ConstraintContext::new(focus_node_term(), shape_id("http://example.org/S"));
         assert!(c.evaluate(&ctx, &store).expect("eval").is_satisfied());
     }
 
@@ -1149,7 +1071,7 @@ mod tests {
         store
             .insert_quad(Quad::new(subj, pred, obj, GraphName::DefaultGraph))
             .expect("insert");
-        let ctx = base_ctx(vec![]);
+        let ctx = ConstraintContext::new(focus_node_term(), shape_id("http://example.org/S"));
         assert!(c.evaluate(&ctx, &store).expect("eval").is_violated());
     }
 }

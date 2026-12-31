@@ -34,7 +34,7 @@ use super::parser_types::{
     rdf_nil_node, rdf_rest_node,
 };
 
-pub(crate) fn determine_shape_type(graph: &Graph, shape_node: &NamedNode) -> Result<ShapeType> {
+pub(crate) fn determine_shape_type(graph: &Graph, shape: &Subject) -> Result<ShapeType> {
     let rdf_type = super::parser_types::rdf_type_node()?;
 
     let node_shape_type = NamedNode::new("http://www.w3.org/ns/shacl#NodeShape")
@@ -43,11 +43,8 @@ pub(crate) fn determine_shape_type(graph: &Graph, shape_node: &NamedNode) -> Res
     let property_shape_type = NamedNode::new("http://www.w3.org/ns/shacl#PropertyShape")
         .map_err(|e| ShaclError::ShapeParsing(format!("Invalid PropertyShape IRI: {e}")))?;
 
-    let type_triples = graph.query_triples(
-        Some(&Subject::NamedNode(shape_node.clone())),
-        Some(&Predicate::NamedNode(rdf_type)),
-        None,
-    );
+    let type_triples =
+        graph.query_triples(Some(shape), Some(&Predicate::NamedNode(rdf_type)), None);
 
     for triple in type_triples {
         if let Object::NamedNode(type_node) = triple.object() {
@@ -62,11 +59,8 @@ pub(crate) fn determine_shape_type(graph: &Graph, shape_node: &NamedNode) -> Res
     let path_prop = NamedNode::new("http://www.w3.org/ns/shacl#path")
         .map_err(|e| ShaclError::ShapeParsing(format!("Invalid path property IRI: {e}")))?;
 
-    let path_triples = graph.query_triples(
-        Some(&Subject::NamedNode(shape_node.clone())),
-        Some(&Predicate::NamedNode(path_prop)),
-        None,
-    );
+    let path_triples =
+        graph.query_triples(Some(shape), Some(&Predicate::NamedNode(path_prop)), None);
 
     if !path_triples.is_empty() {
         return Ok(ShapeType::PropertyShape);
@@ -184,56 +178,6 @@ pub(crate) fn get_boolean_object(
 ) -> Result<Option<bool>> {
     if let Some(literal) = get_literal_object(graph, subject, predicate)? {
         return Ok(extract_bool_literal(&Object::Literal(literal)));
-    }
-    Ok(None)
-}
-
-pub(crate) fn get_named_node_for_subject(
-    graph: &Graph,
-    subject: &Subject,
-    predicate: &NamedNode,
-) -> Result<Option<NamedNode>> {
-    get_named_node_object(graph, subject, predicate)
-}
-
-pub(crate) fn get_string_for_subject(
-    graph: &Graph,
-    subject: &Subject,
-    predicate: &NamedNode,
-) -> Result<Option<String>> {
-    get_string_object(graph, subject, predicate)
-}
-
-pub(crate) fn get_string_with_language_for_subject(
-    graph: &Graph,
-    subject: &Subject,
-    predicate: &NamedNode,
-) -> Result<Option<(String, String)>> {
-    get_string_with_language(graph, subject, predicate)
-}
-
-pub(crate) fn get_integer_for_subject(
-    graph: &Graph,
-    subject: &Subject,
-    predicate: &NamedNode,
-) -> Result<Option<i64>> {
-    get_integer_object(graph, subject, predicate)
-}
-
-pub(crate) fn get_numeric_for_subject(
-    graph: &Graph,
-    subject: &Subject,
-    predicate: &NamedNode,
-) -> Result<Option<oxirs_core::model::Literal>> {
-    let triples = graph.query_triples(
-        Some(subject),
-        Some(&Predicate::NamedNode(predicate.clone())),
-        None,
-    );
-    for triple in triples {
-        if let Object::Literal(literal) = triple.object() {
-            return Ok(Some(literal.clone()));
-        }
     }
     Ok(None)
 }
@@ -549,38 +493,36 @@ pub(crate) fn parse_rdf_list_as_strings(
 
 pub(crate) fn parse_constraints_from_graph(
     graph: &Graph,
-    shape_node: &NamedNode,
+    shape_subject: &Subject,
     shape: &mut Shape,
 ) -> Result<()> {
-    let shape_subject = Subject::NamedNode(shape_node.clone());
-
-    if let Some(class_iri) = get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.class)? {
+    if let Some(class_iri) = get_named_node_object(graph, shape_subject, &SHACL_VOCAB.class)? {
         let constraint = Constraint::Class(ClassConstraint { class_iri });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(datatype_iri) = get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.datatype)?
+    if let Some(datatype_iri) = get_named_node_object(graph, shape_subject, &SHACL_VOCAB.datatype)?
     {
         let constraint = Constraint::Datatype(DatatypeConstraint { datatype_iri });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
     if let Some(node_kind_iri) =
-        get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.node_kind)?
+        get_named_node_object(graph, shape_subject, &SHACL_VOCAB.node_kind)?
     {
         let node_kind = parse_node_kind(&node_kind_iri)?;
         let constraint = Constraint::NodeKind(NodeKindConstraint { node_kind });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(min_count) = get_integer_object(graph, &shape_subject, &SHACL_VOCAB.min_count)? {
+    if let Some(min_count) = get_integer_object(graph, shape_subject, &SHACL_VOCAB.min_count)? {
         let constraint = Constraint::MinCount(MinCountConstraint {
             min_count: min_count.try_into().unwrap_or(0),
         });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(max_count) = get_integer_object(graph, &shape_subject, &SHACL_VOCAB.max_count)? {
+    if let Some(max_count) = get_integer_object(graph, shape_subject, &SHACL_VOCAB.max_count)? {
         let constraint = Constraint::MaxCount(MaxCountConstraint {
             max_count: max_count.try_into().unwrap_or(0),
         });
@@ -588,7 +530,7 @@ pub(crate) fn parse_constraints_from_graph(
     }
 
     if let Some(min_exclusive) =
-        get_literal_object(graph, &shape_subject, &SHACL_VOCAB.min_exclusive)?
+        get_literal_object(graph, shape_subject, &SHACL_VOCAB.min_exclusive)?
     {
         let constraint = Constraint::MinExclusive(MinExclusiveConstraint {
             min_value: min_exclusive,
@@ -597,7 +539,7 @@ pub(crate) fn parse_constraints_from_graph(
     }
 
     if let Some(max_exclusive) =
-        get_literal_object(graph, &shape_subject, &SHACL_VOCAB.max_exclusive)?
+        get_literal_object(graph, shape_subject, &SHACL_VOCAB.max_exclusive)?
     {
         let constraint = Constraint::MaxExclusive(MaxExclusiveConstraint {
             max_value: max_exclusive,
@@ -606,7 +548,7 @@ pub(crate) fn parse_constraints_from_graph(
     }
 
     if let Some(min_inclusive) =
-        get_literal_object(graph, &shape_subject, &SHACL_VOCAB.min_inclusive)?
+        get_literal_object(graph, shape_subject, &SHACL_VOCAB.min_inclusive)?
     {
         let constraint = Constraint::MinInclusive(MinInclusiveConstraint {
             min_value: min_inclusive,
@@ -615,7 +557,7 @@ pub(crate) fn parse_constraints_from_graph(
     }
 
     if let Some(max_inclusive) =
-        get_literal_object(graph, &shape_subject, &SHACL_VOCAB.max_inclusive)?
+        get_literal_object(graph, shape_subject, &SHACL_VOCAB.max_inclusive)?
     {
         let constraint = Constraint::MaxInclusive(MaxInclusiveConstraint {
             max_value: max_inclusive,
@@ -623,22 +565,22 @@ pub(crate) fn parse_constraints_from_graph(
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(min_length) = get_integer_object(graph, &shape_subject, &SHACL_VOCAB.min_length)? {
+    if let Some(min_length) = get_integer_object(graph, shape_subject, &SHACL_VOCAB.min_length)? {
         let constraint = Constraint::MinLength(MinLengthConstraint {
             min_length: min_length.try_into().unwrap_or(0),
         });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(max_length) = get_integer_object(graph, &shape_subject, &SHACL_VOCAB.max_length)? {
+    if let Some(max_length) = get_integer_object(graph, shape_subject, &SHACL_VOCAB.max_length)? {
         let constraint = Constraint::MaxLength(MaxLengthConstraint {
             max_length: max_length.try_into().unwrap_or(0),
         });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(pattern) = get_string_object(graph, &shape_subject, &SHACL_VOCAB.pattern)? {
-        let flags = get_string_object(graph, &shape_subject, &SHACL_VOCAB.flags)?;
+    if let Some(pattern) = get_string_object(graph, shape_subject, &SHACL_VOCAB.pattern)? {
+        let flags = get_string_object(graph, shape_subject, &SHACL_VOCAB.flags)?;
         let constraint = Constraint::Pattern(PatternConstraint {
             pattern,
             flags,
@@ -647,14 +589,12 @@ pub(crate) fn parse_constraints_from_graph(
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(unique_lang) = get_boolean_object(graph, &shape_subject, &SHACL_VOCAB.unique_lang)?
-    {
+    if let Some(unique_lang) = get_boolean_object(graph, shape_subject, &SHACL_VOCAB.unique_lang)? {
         let constraint = Constraint::UniqueLang(UniqueLangConstraint { unique_lang });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    if let Some(equals_property) =
-        get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.equals)?
+    if let Some(equals_property) = get_named_node_object(graph, shape_subject, &SHACL_VOCAB.equals)?
     {
         let constraint = Constraint::Equals(EqualsConstraint {
             property: Term::NamedNode(equals_property),
@@ -663,7 +603,7 @@ pub(crate) fn parse_constraints_from_graph(
     }
 
     if let Some(disjoint_property) =
-        get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.disjoint)?
+        get_named_node_object(graph, shape_subject, &SHACL_VOCAB.disjoint)?
     {
         let constraint = Constraint::Disjoint(DisjointConstraint {
             property: Term::NamedNode(disjoint_property),
@@ -672,7 +612,7 @@ pub(crate) fn parse_constraints_from_graph(
     }
 
     if let Some(less_than_property) =
-        get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.less_than)?
+        get_named_node_object(graph, shape_subject, &SHACL_VOCAB.less_than)?
     {
         let constraint = Constraint::LessThan(LessThanConstraint {
             property: Term::NamedNode(less_than_property),
@@ -681,7 +621,7 @@ pub(crate) fn parse_constraints_from_graph(
     }
 
     if let Some(less_than_or_equals_property) =
-        get_named_node_object(graph, &shape_subject, &SHACL_VOCAB.less_than_or_equals)?
+        get_named_node_object(graph, shape_subject, &SHACL_VOCAB.less_than_or_equals)?
     {
         let constraint = Constraint::LessThanOrEquals(LessThanOrEqualsConstraint {
             property: Term::NamedNode(less_than_or_equals_property),
@@ -689,14 +629,14 @@ pub(crate) fn parse_constraints_from_graph(
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
-    let in_values = parse_rdf_list_as_terms(graph, &shape_subject, &SHACL_VOCAB.in_list)?;
+    let in_values = parse_rdf_list_as_terms(graph, shape_subject, &SHACL_VOCAB.in_list)?;
     if !in_values.is_empty() {
         let constraint = Constraint::In(InConstraint { values: in_values });
         shape.add_constraint(constraint.component_id(), constraint);
     }
 
     let has_value_triples = graph.query_triples(
-        Some(&shape_subject),
+        Some(shape_subject),
         Some(&Predicate::NamedNode(SHACL_VOCAB.has_value.clone())),
         None,
     );
@@ -707,177 +647,18 @@ pub(crate) fn parse_constraints_from_graph(
             Object::Literal(lit) => Term::Literal(lit.clone()),
             Object::Variable(_) | Object::QuotedTriple(_) => continue,
         };
-        let constraint = Constraint::HasValue(HasValueConstraint { value: value_term });
-        shape.add_constraint(constraint.component_id(), constraint);
+        shape.add_further_constraint(Constraint::HasValue(HasValueConstraint {
+            value: value_term,
+        }));
     }
 
     let language_in_values =
-        parse_rdf_list_as_strings(graph, &shape_subject, &SHACL_VOCAB.language_in)?;
+        parse_rdf_list_as_strings(graph, shape_subject, &SHACL_VOCAB.language_in)?;
     if !language_in_values.is_empty() {
         let constraint = Constraint::LanguageIn(LanguageInConstraint {
             languages: language_in_values,
         });
         shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    Ok(())
-}
-
-pub(crate) fn parse_constraints_from_blank_node(
-    graph: &Graph,
-    blank_subject: &Subject,
-    shape: &mut Shape,
-) -> Result<()> {
-    if let Some(min_count) = get_integer_for_subject(graph, blank_subject, &SHACL_VOCAB.min_count)?
-    {
-        let constraint = Constraint::MinCount(MinCountConstraint {
-            min_count: min_count as u32,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(max_count) = get_integer_for_subject(graph, blank_subject, &SHACL_VOCAB.max_count)?
-    {
-        let constraint = Constraint::MaxCount(MaxCountConstraint {
-            max_count: max_count as u32,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(datatype_node) =
-        get_named_node_for_subject(graph, blank_subject, &SHACL_VOCAB.datatype)?
-    {
-        let constraint = Constraint::Datatype(DatatypeConstraint {
-            datatype_iri: datatype_node,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(node_kind_iri) =
-        get_named_node_for_subject(graph, blank_subject, &SHACL_VOCAB.node_kind)?
-    {
-        if let Ok(node_kind) = parse_node_kind(&node_kind_iri) {
-            let constraint = Constraint::NodeKind(NodeKindConstraint { node_kind });
-            shape.add_constraint(constraint.component_id(), constraint);
-        }
-    }
-
-    if let Some(pattern) = get_string_for_subject(graph, blank_subject, &SHACL_VOCAB.pattern)? {
-        let flags = get_string_for_subject(graph, blank_subject, &SHACL_VOCAB.flags)?;
-        let constraint = Constraint::Pattern(PatternConstraint {
-            pattern,
-            flags,
-            message: None,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(class_node) = get_named_node_for_subject(graph, blank_subject, &SHACL_VOCAB.class)?
-    {
-        let constraint = Constraint::Class(ClassConstraint {
-            class_iri: class_node,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    let in_values = parse_rdf_list_as_terms(graph, blank_subject, &SHACL_VOCAB.in_list)?;
-    if !in_values.is_empty() {
-        let constraint = Constraint::In(InConstraint { values: in_values });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    let has_value_triples = graph.query_triples(
-        Some(blank_subject),
-        Some(&Predicate::NamedNode(SHACL_VOCAB.has_value.clone())),
-        None,
-    );
-    for triple in has_value_triples {
-        let value_term = match triple.object() {
-            Object::NamedNode(node) => Term::NamedNode(node.clone()),
-            Object::BlankNode(node) => Term::BlankNode(node.clone()),
-            Object::Literal(lit) => Term::Literal(lit.clone()),
-            Object::Variable(_) | Object::QuotedTriple(_) => continue,
-        };
-        let constraint = Constraint::HasValue(HasValueConstraint { value: value_term });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(min_length) =
-        get_integer_for_subject(graph, blank_subject, &SHACL_VOCAB.min_length)?
-    {
-        let constraint = Constraint::MinLength(MinLengthConstraint {
-            min_length: min_length as u32,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(max_length) =
-        get_integer_for_subject(graph, blank_subject, &SHACL_VOCAB.max_length)?
-    {
-        let constraint = Constraint::MaxLength(MaxLengthConstraint {
-            max_length: max_length as u32,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(min_exclusive) =
-        get_numeric_for_subject(graph, blank_subject, &SHACL_VOCAB.min_exclusive)?
-    {
-        let constraint = Constraint::MinExclusive(MinExclusiveConstraint {
-            min_value: min_exclusive,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(max_exclusive) =
-        get_numeric_for_subject(graph, blank_subject, &SHACL_VOCAB.max_exclusive)?
-    {
-        let constraint = Constraint::MaxExclusive(MaxExclusiveConstraint {
-            max_value: max_exclusive,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(min_inclusive) =
-        get_numeric_for_subject(graph, blank_subject, &SHACL_VOCAB.min_inclusive)?
-    {
-        let constraint = Constraint::MinInclusive(MinInclusiveConstraint {
-            min_value: min_inclusive,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    if let Some(max_inclusive) =
-        get_numeric_for_subject(graph, blank_subject, &SHACL_VOCAB.max_inclusive)?
-    {
-        let constraint = Constraint::MaxInclusive(MaxInclusiveConstraint {
-            max_value: max_inclusive,
-        });
-        shape.add_constraint(constraint.component_id(), constraint);
-    }
-
-    Ok(())
-}
-
-pub(crate) fn parse_metadata_from_blank_node(
-    graph: &Graph,
-    blank_subject: &Subject,
-    shape: &mut Shape,
-) -> Result<()> {
-    if let Some(label) = get_string_for_subject(graph, blank_subject, &SHACL_VOCAB.label)? {
-        shape.label = Some(label);
-    }
-
-    if let Some(description) =
-        get_string_for_subject(graph, blank_subject, &SHACL_VOCAB.description)?
-    {
-        shape.description = Some(description);
-    }
-
-    if let Some((message, lang_tag)) =
-        get_string_with_language_for_subject(graph, blank_subject, &SHACL_VOCAB.message)?
-    {
-        shape.messages.insert(lang_tag, message);
     }
 
     Ok(())
@@ -933,6 +714,35 @@ pub(crate) fn find_shape_iris(graph: &Graph) -> Result<Vec<String>> {
         for triple in triples {
             if let Subject::NamedNode(shape_node) = triple.subject() {
                 shape_iris.insert(shape_node.as_str().to_string());
+            }
+        }
+    }
+
+    // What a shape refers to is a shape too, whatever it is declared with. An
+    // IRI the graph says nothing about is left out: using it is an error later.
+    let mut referenced = Vec::new();
+    for predicate in [
+        &SHACL_VOCAB.node,
+        &SHACL_VOCAB.not,
+        &SHACL_VOCAB.property,
+        &SHACL_VOCAB.qualified_value_shape,
+    ] {
+        let predicate = Predicate::NamedNode(predicate.clone());
+        for triple in graph.query_triples(None, Some(&predicate), None) {
+            referenced.push(Term::from(triple.object().clone()));
+        }
+    }
+    for predicate in [&SHACL_VOCAB.and, &SHACL_VOCAB.or, &SHACL_VOCAB.xone] {
+        let predicate = Predicate::NamedNode(predicate.clone());
+        for triple in graph.query_triples(None, Some(&predicate), None) {
+            referenced.extend(parse_rdf_list_to_terms(graph, triple.object())?);
+        }
+    }
+    for term in referenced {
+        if let Term::NamedNode(node) = term {
+            let subject = Subject::NamedNode(node.clone());
+            if !graph.query_triples(Some(&subject), None, None).is_empty() {
+                shape_iris.insert(node.as_str().to_string());
             }
         }
     }

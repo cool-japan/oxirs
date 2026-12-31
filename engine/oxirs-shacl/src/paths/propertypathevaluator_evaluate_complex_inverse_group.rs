@@ -7,7 +7,10 @@
 use super::prelude::*;
 
 impl PropertyPathEvaluator {
-    /// Evaluate inverse of a complex path
+    /// Evaluate the inverse of a path that is not a single predicate.
+    ///
+    /// The inverse is moved inwards until it applies to predicates only, for
+    /// example `^(a/b)` is `^b/^a`, so no candidate start nodes are tried out.
     pub(super) fn evaluate_complex_inverse(
         &self,
         store: &dyn Store,
@@ -16,110 +19,23 @@ impl PropertyPathEvaluator {
         graph_name: Option<&str>,
         depth: usize,
     ) -> Result<Vec<Term>> {
-        let mut result = Vec::new();
-        let mut candidates: HashSet<Term> = HashSet::new();
-
-        // Paginate the candidate-subject scan (OFFSET/LIMIT) instead of taking a
-        // single `LIMIT 1000` snapshot, so graphs with more than 1000 distinct
-        // subjects are still fully considered. `max_intermediate_results` is a
-        // real, error-producing hard limit: if the candidate set grows past it
-        // we fail loudly instead of silently returning an incomplete result.
-        const PAGE_SIZE: usize = 1000;
-        let mut offset: usize = 0;
-        loop {
-            let candidate_query = if let Some(graph) = graph_name {
-                format!(
-                    r#"
-                    SELECT DISTINCT ?candidate WHERE {{
-                        GRAPH <{graph}> {{
-                            ?candidate ?p ?o .
-                        }}
-                    }}
-                    LIMIT {PAGE_SIZE} OFFSET {offset}
-                "#
-                )
-            } else {
-                format!(
-                    "SELECT DISTINCT ?candidate WHERE {{ ?candidate ?p ?o . }} LIMIT {PAGE_SIZE} OFFSET {offset}"
-                )
-            };
-
-            match self.execute_path_query(store, &candidate_query) {
-                Ok(results) => {
-                    let mut page_count = 0usize;
-                    if let oxirs_core::query::QueryResult::Select {
-                        variables: _,
-                        bindings,
-                    } = results
-                    {
-                        page_count = bindings.len();
-                        for binding in bindings {
-                            if let Some(candidate) = binding.get("candidate") {
-                                candidates.insert(candidate.clone());
-                            }
-                        }
-                    }
-
-                    if page_count < PAGE_SIZE {
-                        // Fewer rows than requested page size: scan exhausted.
-                        break;
-                    }
-                    offset = offset.saturating_add(PAGE_SIZE);
-                }
-                Err(e) => {
-                    tracing::error!("Failed to get candidates for complex inverse path: {}", e);
-                    candidates = self.get_candidates_direct(store, graph_name)?;
-                    break;
-                }
+        let inverse = |path: &PropertyPath| Box::new(PropertyPath::Inverse(Box::new(path.clone())));
+        let path = match inner_path {
+            PropertyPath::Predicate(predicate) => {
+                return self.evaluate_inverse_predicate(store, start_node, predicate, graph_name);
             }
-
-            if candidates.len() > self.max_intermediate_results {
-                return Err(ShaclError::PropertyPath(format!(
-                    "Complex inverse path candidate scan exceeded the limit of {} distinct \
-                     subjects; the graph is too large to fully evaluate this inverse path \
-                     without truncation",
-                    self.max_intermediate_results
-                )));
+            PropertyPath::Inverse(path) => (**path).clone(),
+            PropertyPath::Sequence(paths) => {
+                PropertyPath::Sequence(paths.iter().rev().map(|p| *inverse(p)).collect())
             }
-        }
-
-        if candidates.len() > self.max_intermediate_results {
-            return Err(ShaclError::PropertyPath(format!(
-                "Complex inverse path candidate set exceeded the limit of {} distinct subjects; \
-                 the graph is too large to fully evaluate this inverse path without truncation",
-                self.max_intermediate_results
-            )));
-        }
-
-        tracing::debug!(
-            "Testing {} candidates for complex inverse path",
-            candidates.len()
-        );
-        for candidate in candidates {
-            if depth > self.max_depth.saturating_sub(5) {
-                tracing::warn!("Stopping complex inverse path evaluation due to depth limit");
-                break;
+            PropertyPath::Alternative(paths) => {
+                PropertyPath::Alternative(paths.iter().map(|p| *inverse(p)).collect())
             }
-            match self.evaluate_path_impl(store, &candidate, inner_path, graph_name, depth + 1) {
-                Ok(path_values) => {
-                    if path_values.contains(start_node) {
-                        result.push(candidate);
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!("Failed to evaluate path for candidate: {}", e);
-                }
-            }
-            if result.len() > self.max_intermediate_results {
-                return Err(ShaclError::PropertyPath(format!(
-                    "Complex inverse path result set exceeded the limit of {} items; refusing \
-                     to silently truncate results",
-                    self.max_intermediate_results
-                )));
-            }
-        }
-        tracing::debug!("Complex inverse path found {} results", result.len());
-        Ok(result)
+            PropertyPath::ZeroOrMore(path) => PropertyPath::ZeroOrMore(inverse(path)),
+            PropertyPath::OneOrMore(path) => PropertyPath::OneOrMore(inverse(path)),
+            PropertyPath::ZeroOrOne(path) => PropertyPath::ZeroOrOne(inverse(path)),
+        };
+        self.evaluate_path_impl(store, start_node, &path, graph_name, depth + 1)
     }
     /// Evaluate a sequence path (path1 / path2 / ...)
     pub(super) fn evaluate_sequence(
@@ -135,11 +51,17 @@ impl PropertyPathEvaluator {
         }
         let mut current_nodes = vec![start_node.clone()];
         for path in paths {
+            // The values of a path are a set, however many ways lead to a node.
+            let mut seen = HashSet::new();
             let mut next_nodes = Vec::new();
             for node in &current_nodes {
                 let path_values =
                     self.evaluate_path_impl(store, node, path, graph_name, depth + 1)?;
-                next_nodes.extend(path_values);
+                for value in path_values {
+                    if seen.insert(value.clone()) {
+                        next_nodes.push(value);
+                    }
+                }
                 if next_nodes.len() > self.max_intermediate_results {
                     return Err(ShaclError::PropertyPath(format!(
                         "Too many intermediate results ({}), limit is {}",
@@ -246,24 +168,6 @@ impl PropertyPathEvaluator {
         }
         Ok(result.into_iter().collect())
     }
-    /// Execute a path query using oxirs-core query engine
-    pub(super) fn execute_path_query(
-        &self,
-        store: &dyn Store,
-        query: &str,
-    ) -> Result<oxirs_core::query::QueryResult> {
-        use oxirs_core::query::QueryEngine;
-        let query_engine = QueryEngine::new();
-        tracing::debug!("Executing path query: {}", query);
-        let parser = oxirs_core::query::parser::SparqlParser::new();
-        let parsed_query = parser
-            .parse(query)
-            .map_err(|e| ShaclError::PropertyPath(format!("Query parsing failed: {e}")))?;
-        let result = query_engine
-            .execute_query(&parsed_query, store)
-            .map_err(|e| ShaclError::PropertyPath(format!("Path query execution failed: {e}")))?;
-        Ok(result)
-    }
 }
 
 #[cfg(test)]
@@ -278,80 +182,130 @@ mod tests {
         NamedNode::new(iri).expect("valid IRI")
     }
 
-    /// The candidate-subject scan must fail loudly (a real, error-producing
-    /// hard limit) instead of silently truncating results when the number of
-    /// distinct candidate subjects exceeds `max_intermediate_results`.
-    #[test]
-    fn regression_complex_inverse_candidate_scan_hard_limit_is_fail_loud() {
+    /// a -p-> m1, m2 -q-> z, and b -p-> m1.
+    fn diamond() -> ConcreteStore {
         let store = ConcreteStore::new().expect("store");
-        // 5 distinct candidate subjects, each with one arbitrary triple.
+        for (s, p, o) in [
+            ("a", "p", "m1"),
+            ("a", "p", "m2"),
+            ("b", "p", "m1"),
+            ("m1", "q", "z"),
+            ("m2", "q", "z"),
+            ("other", "p", "elsewhere"),
+        ] {
+            store
+                .insert_quad(Quad::new(ex(s), ex(p), ex(o), GraphName::DefaultGraph))
+                .expect("insert");
+        }
+        store
+    }
+
+    fn ex(name: &str) -> NamedNode {
+        nn(&format!("http://example.org/{name}"))
+    }
+
+    fn step(name: &str) -> PropertyPath {
+        PropertyPath::Predicate(ex(name))
+    }
+
+    fn inverse(path: PropertyPath) -> PropertyPath {
+        PropertyPath::Inverse(Box::new(path))
+    }
+
+    /// The local names of the values, sorted and with any duplicates kept.
+    fn values(store: &ConcreteStore, start: &str, path: &PropertyPath) -> Vec<String> {
+        let mut names: Vec<String> = PropertyPathEvaluator::new()
+            .evaluate_path(store, &Term::NamedNode(ex(start)), path, None)
+            .expect("path evaluates")
+            .iter()
+            .map(|t| t.as_str().replace("http://example.org/", ""))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_sequence_yields_each_value_once() {
+        let path = PropertyPath::Sequence(vec![step("p"), step("q")]);
+        assert_eq!(values(&diamond(), "a", &path), ["z"]);
+    }
+
+    #[test]
+    fn the_inverse_of_every_kind_of_path_is_exact() {
+        let store = diamond();
+        let seq = PropertyPath::Sequence(vec![step("p"), step("q")]);
+        let alt = PropertyPath::Alternative(vec![step("p"), step("q")]);
+        let cases = [
+            (inverse(seq), "z", vec!["a", "b"]),
+            (inverse(alt.clone()), "m1", vec!["a", "b"]),
+            (inverse(inverse(step("p"))), "a", vec!["m1", "m2"]),
+            (
+                inverse(PropertyPath::OneOrMore(Box::new(alt.clone()))),
+                "z",
+                vec!["a", "b", "m1", "m2"],
+            ),
+            (
+                inverse(PropertyPath::ZeroOrMore(Box::new(alt))),
+                "z",
+                vec!["a", "b", "m1", "m2", "z"],
+            ),
+            (
+                inverse(PropertyPath::ZeroOrOne(Box::new(step("q")))),
+                "z",
+                vec!["m1", "m2", "z"],
+            ),
+        ];
+        for (path, start, expected) in cases {
+            assert_eq!(values(&store, start, &path), expected, "{path:?}");
+        }
+    }
+
+    /// The size limit counts the values on the way and not the subjects of the
+    /// graph, and going over it is an error.
+    #[test]
+    fn the_result_limit_is_an_error_and_ignores_unrelated_subjects() {
+        let store = ConcreteStore::new().expect("store");
         for i in 0..5 {
+            for (s, p, o) in [
+                (format!("s{i}"), "p", "m"),
+                (format!("unrelated{i}"), "r", "x"),
+            ] {
+                store
+                    .insert_quad(Quad::new(ex(&s), ex(p), ex(o), GraphName::DefaultGraph))
+                    .expect("insert");
+            }
+        }
+        let path = inverse(PropertyPath::Sequence(vec![step("p")]));
+        let start = Term::NamedNode(ex("m"));
+        let run = |limit| {
+            PropertyPathEvaluator::with_limits(50, limit).evaluate_path(&store, &start, &path, None)
+        };
+        assert_eq!(run(5).expect("within the limit").len(), 5);
+        assert!(run(4).is_err());
+    }
+
+    /// A blank node as the start node means that node and not any node.
+    #[test]
+    fn a_blank_node_has_only_its_own_values() {
+        use oxirs_core::model::BlankNode;
+        let store = ConcreteStore::new().expect("store");
+        let (x, y) = (
+            BlankNode::new("x").expect("id"),
+            BlankNode::new("y").expect("id"),
+        );
+        for (node, value) in [(&x, "vx"), (&y, "vy")] {
             store
                 .insert_quad(Quad::new(
-                    nn(&format!("http://example.org/subject{i}")),
-                    nn("http://example.org/p"),
-                    nn("http://example.org/o"),
+                    node.clone(),
+                    ex("p"),
+                    ex(value),
                     GraphName::DefaultGraph,
                 ))
                 .expect("insert");
         }
-
-        // max_intermediate_results = 3 forces the candidate-scan hard limit
-        // (5 candidates > 3) to trip instead of silently truncating.
-        let evaluator = PropertyPathEvaluator::with_limits(50, 3);
-        let inner_path = PropertyPath::Predicate(nn("http://example.org/knows"));
-        let start_node = Term::NamedNode(nn("http://example.org/target"));
-
-        let result = evaluator.evaluate_complex_inverse(&store, &start_node, &inner_path, None, 0);
-
-        assert!(
-            result.is_err(),
-            "exceeding the candidate-scan hard limit must fail loudly, not silently truncate"
-        );
-    }
-
-    /// Below the hard limit, evaluation must still succeed and correctly
-    /// identify matches (regression guard against the fix being overly
-    /// aggressive).
-    #[test]
-    fn regression_complex_inverse_below_limit_finds_real_match() {
-        let store = ConcreteStore::new().expect("store");
-        let target = nn("http://example.org/target");
-        let matching_candidate = nn("http://example.org/matches");
-        let non_matching_candidate = nn("http://example.org/nomatch");
-        let knows = nn("http://example.org/knows");
-
-        // matching_candidate --knows--> target
-        store
-            .insert_quad(Quad::new(
-                matching_candidate.clone(),
-                knows.clone(),
-                target.clone(),
-                GraphName::DefaultGraph,
-            ))
-            .expect("insert matching triple");
-        // non_matching_candidate has some unrelated triple, so it's a
-        // candidate but does not reach `target` via `knows`.
-        store
-            .insert_quad(Quad::new(
-                non_matching_candidate,
-                nn("http://example.org/other"),
-                nn("http://example.org/somethingElse"),
-                GraphName::DefaultGraph,
-            ))
-            .expect("insert unrelated triple");
-
-        let evaluator = PropertyPathEvaluator::with_limits(50, 10_000);
-        let inner_path = PropertyPath::Predicate(knows);
-        let start_node = Term::NamedNode(target);
-
-        let result = evaluator
-            .evaluate_complex_inverse(&store, &start_node, &inner_path, None, 0)
-            .expect("evaluation should succeed below the hard limit");
-
-        assert!(
-            result.contains(&Term::NamedNode(matching_candidate)),
-            "the real inverse match must be found, got {result:?}"
-        );
+        let found = PropertyPathEvaluator::new()
+            .evaluate_path(&store, &Term::BlankNode(x), &step("p"), None)
+            .expect("path evaluates");
+        assert_eq!(found, [Term::NamedNode(ex("vx"))]);
     }
 }

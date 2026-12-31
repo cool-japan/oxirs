@@ -69,9 +69,25 @@ impl Graph {
         predicate: Option<&Predicate>,
         object: Option<&Object>,
     ) -> Vec<Triple> {
+        let Some(subject) = subject else {
+            return self
+                .triples
+                .iter()
+                .filter(|triple| triple.matches_pattern(None, predicate, object))
+                .cloned()
+                .collect();
+        };
+        // Triples are ordered by subject first, so those of one subject are
+        // adjacent. The empty IRI sorts before every other predicate and object.
+        let first = Triple::new(
+            subject.clone(),
+            NamedNode::new_unchecked(""),
+            NamedNode::new_unchecked(""),
+        );
         self.triples
-            .iter()
-            .filter(|triple| triple.matches_pattern(subject, predicate, object))
+            .range(first..)
+            .take_while(|triple| triple.subject() == subject)
+            .filter(|triple| triple.matches_pattern(None, predicate, object))
             .cloned()
             .collect()
     }
@@ -516,6 +532,55 @@ mod tests {
 
     fn create_test_triples(count: usize) -> Vec<Triple> {
         (0..count).map(create_test_triple).collect()
+    }
+
+    #[test]
+    fn query_by_subject_finds_what_a_full_scan_finds() {
+        let iri = |s: &str| NamedNode::new_unchecked(s);
+        let quoted = Triple::new(iri("urn:a"), iri("urn:p"), iri("urn:o"));
+        let subjects: Vec<Subject> = vec![
+            iri("urn:a").into(),
+            iri("urn:ab").into(),
+            iri("urn:b").into(),
+            BlankNode::new("a").expect("blank node").into(),
+            BlankNode::new("b").expect("blank node").into(),
+            Variable::new("a").expect("variable").into(),
+            Subject::QuotedTriple(Box::new(crate::model::star::QuotedTriple::new(quoted))),
+        ];
+        let predicates: Vec<Predicate> = vec![
+            iri("urn:p").into(),
+            iri("urn:q").into(),
+            Variable::new("p").expect("variable").into(),
+        ];
+        let objects: Vec<Object> = vec![
+            iri("urn:o").into(),
+            BlankNode::new("o").expect("blank node").into(),
+            Literal::new("").into(),
+            Literal::new("o").into(),
+        ];
+        let mut graph = Graph::new();
+        for s in &subjects {
+            for p in &predicates {
+                for o in &objects {
+                    graph.insert(Triple::new(s.clone(), p.clone(), o.clone()));
+                }
+            }
+        }
+        for s in &subjects {
+            for p in [None, Some(&predicates[0]), Some(&predicates[2])] {
+                for o in [None, Some(&objects[0]), Some(&objects[2])] {
+                    let scan: Vec<Triple> = graph
+                        .iter()
+                        .filter(|t| t.matches_pattern(Some(s), p, o))
+                        .cloned()
+                        .collect();
+                    assert!(!scan.is_empty());
+                    assert_eq!(graph.query_triples(Some(s), p, o), scan);
+                }
+            }
+        }
+        let absent: Subject = iri("urn:aa").into();
+        assert!(graph.query_triples(Some(&absent), None, None).is_empty());
     }
 
     #[test]

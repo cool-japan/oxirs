@@ -19,7 +19,7 @@ A high-performance SHACL (Shapes Constraint Language) validator for RDF data, im
 - **Shape-based Constraints** - Nested shape validation and qualified cardinality
 - **Target Selection** - Class, node, and property-based targeting, plus SPARQL-based (`sh:target`) and single-hop property-path targets that execute against the store
 - **Subclass-Aware Class Targeting** - Reflexive+transitive `rdfs:subClassOf` closure (`advanced_features::subclass_closure`, Floyd–Warshall over a boolean adjacency matrix), so `sh:class` and implicit-class targets honor subclassing instead of exact-type matching only
-- **SHACL-SPARQL / SHACL-AF** - SPARQL-based constraints, SPARQL targets, and ASK validators
+- **SHACL-SPARQL / SHACL-AF** - SPARQL-based constraints, SPARQL targets, and ASK validators. `sh:sparql` constraints have to be added through the Rust API: they are not read from an RDF shapes graph, and loading one that has them logs a warning
 - **W3C Test Suite Compliance** - 27/27 W3C SHACL Core constraint types; 47/47 real conformance tests passing
 - **Performance Optimization** - Constraint evaluation caching, parallelization, and incremental validation
 - **Validation Reports** - W3C-compliant violation reports; JUnit, TAP, SARIF, and JSON output for CI/CD integration

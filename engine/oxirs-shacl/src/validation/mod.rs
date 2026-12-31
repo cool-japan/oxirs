@@ -21,6 +21,7 @@ pub mod engine;
 pub mod error_recovery;
 pub mod ml_integration;
 pub mod multi_graph;
+pub(crate) mod nested;
 pub mod stats;
 #[cfg(feature = "async")]
 pub mod streaming;
@@ -196,7 +197,7 @@ impl ValidationViolation {
             result_path: None,
             value: None,
             source_shape,
-            source_constraint_component,
+            source_constraint_component: source_constraint_component.component(),
             result_severity,
             result_message: None,
             details: HashMap::new(),
